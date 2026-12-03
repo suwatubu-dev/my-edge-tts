@@ -1,195 +1,187 @@
 import os
-import math
+import re
 import uuid
 import textwrap
+import urllib.parse
+import httpx
+import edge_tts
 import subprocess
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from PIL import Image, ImageDraw, ImageFont
-import edge_tts
 
 app = FastAPI()
 
-FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tahoma.ttf")
+FONT_PATH = "/usr/share/fonts/truetype/tlwg/Garuda-Bold.ttf"
+if not os.path.exists(FONT_PATH):
+    FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
 
 class ReelsRequest(BaseModel):
-    topic: str = "อัปเดต AI Automation ลดงานซ้ำซาก"
-    node1: str = "รับข้อมูลอัตโนมัติ"
-    node2: str = "AI ประมวลผล"
-    node3: str = "ส่งผลลัพธ์ทันที"
+    topic: str = "AI Automation"
+    node1: str = "Trigger"
+    node2: str = "AI Agent"
+    node3: str = "Auto Post"
     script: str
     voice: str = "th-TH-NiwatNeural"
     rate: str = "+5%"
 
+
+class MultiSceneRequest(BaseModel):
+    topic: str = "AI Automation"
+    scene1_text: str
+    scene1_prompt: str
+    scene2_text: str
+    scene2_prompt: str
+    scene3_text: str
+    scene3_prompt: str
+    scene4_text: str
+    scene4_prompt: str
+    voice: str = "th-TH-NiwatNeural"
+    rate: str = "+5%"
+
+
 def get_audio_duration(audio_path: str) -> float:
     cmd = [
-        "ffprobe", "-v", "error", "-show_entries",
-        "format=duration", "-of",
-        "default=noprint_wrappers=1:nokey=1", audio_path
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", audio_path
     ]
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True)
     try:
-        return float(result.stdout.strip())
+        return max(float(res.stdout.strip()), 2.0)
     except Exception:
-        return 30.0
+        return 10.0
 
-def draw_rounded_box(draw, xy, radius, fill, outline=None, width=3):
-    draw.rounded_rectangle(xy, radius=radius, fill=fill, outline=outline, width=width)
 
-def load_font(size: int):
-    if os.path.exists(FONT_PATH):
-        return ImageFont.truetype(FONT_PATH, size)
-    return ImageFont.load_default()
+def create_fallback_bg(img_path: str, title: str, scene_num: int):
+    img = Image.new("RGB", (720, 1280), color=(15, 23, 42))
+    draw = ImageDraw.Draw(img)
+    for y in range(0, 1280, 40):
+        draw.line([(0, y), (720, y)], fill=(30, 41, 59), width=1)
+    for x in range(0, 720, 40):
+        draw.line([(x, 0), (x, 1280)], fill=(30, 41, 59), width=1)
+    try:
+        font = ImageFont.truetype(FONT_PATH, 42)
+    except Exception:
+        font = ImageFont.load_default()
+    wrapped = textwrap.fill(f"Scene {scene_num}: {title}", width=22)
+    draw.multiline_text((60, 560), wrapped, fill=(56, 189, 248), font=font, align="center")
+    img.save(img_path)
 
-def render_animation_frames(req: ReelsRequest, frames_dir: str, fps: int = 12, loop_seconds: int = 4):
-    W, H = 720, 1280
-    total_frames = fps * loop_seconds
 
-    font_badge = load_font(22)
-    font_brand = load_font(22)
-    font_title = load_font(44)
-    font_step_tag = load_font(20)
-    font_node = load_font(30)
-    font_sub = load_font(24)
+def add_subtitle_overlay(raw_img_path: str, out_img_path: str, topic: str, subtitle_text: str):
+    base = Image.open(raw_img_path).convert("RGBA").resize((720, 1280))
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
 
-    wrapped_topic = "\n".join(textwrap.wrap(req.topic, width=22))[:90]
+    # แถบหัวข้อด้านบน
+    draw.rounded_rectangle([(30, 50), (690, 165)], radius=20, fill=(10, 15, 30, 210), outline=(56, 189, 248, 255), width=3)
+    # แถบซับไตเติลด้านล่าง
+    draw.rounded_rectangle([(30, 960), (690, 1210)], radius=24, fill=(10, 15, 30, 220), outline=(168, 85, 247, 255), width=3)
 
-    for f in range(total_frames):
-        t = f / total_frames
-        img = Image.new("RGB", (W, H), (10, 15, 28))
-        draw = ImageDraw.Draw(img, "RGBA")
+    try:
+        font_topic = ImageFont.truetype(FONT_PATH, 32)
+        font_sub = ImageFont.truetype(FONT_PATH, 30)
+    except Exception:
+        font_topic = ImageFont.load_default()
+        font_sub = ImageFont.load_default()
 
-        # 1. พื้นหลัง Cyber Grid เคลื่อนที่
-        grid_size = 60
-        offset_y = int(t * grid_size)
-        for x in range(0, W + grid_size, grid_size):
-            draw.line([(x, 0), (x, H)], fill=(30, 41, 59, 110), width=1)
-        for y in range(-grid_size, H + grid_size, grid_size):
-            draw.line([(0, y + offset_y), (W, y + offset_y)], fill=(30, 41, 59, 110), width=1)
+    topic_lines = textwrap.wrap(topic, width=28)[:2]
+    draw.multiline_text((55, 72), "\n".join(topic_lines), fill=(56, 189, 248, 255), font=font_topic)
 
-        # 2. วงแสงเรือง (Ambient Glow) ขยับตามจังหวะหายใจ
-        pulse = 0.5 + 0.5 * math.sin(t * 2 * math.pi)
-        glow_r = int(220 + 30 * pulse)
-        draw.ellipse([W//2 - glow_r, 120 - glow_r//2, W//2 + glow_r, 120 + glow_r], fill=(56, 189, 248, 25))
-        draw.ellipse([W//2 - glow_r, 820 - glow_r//2, W//2 + glow_r, 820 + glow_r], fill=(168, 85, 247, 25))
+    clean_sub = re.sub(r"\s+", " ", subtitle_text).strip()
+    sub_lines = textwrap.wrap(clean_sub, width=30)[:4]
+    draw.multiline_text((55, 985), "\n".join(sub_lines), fill=(255, 255, 255, 255), font=font_sub, spacing=8)
 
-        # 3. แถบหัวข้อด้านบน (Header Badge)
-        draw_rounded_box(draw, [48, 56, 330, 108], radius=24, fill=(56, 189, 248, 255))
-        draw.text((68, 68), "N8N AUTO WORKFLOW", font=font_badge, fill=(10, 15, 28))
-        draw.text((350, 68), "AI Work Flow Automation", font=font_brand, fill=(148, 163, 184))
+    combined = Image.alpha_composite(base, overlay).convert("RGB")
+    combined.save(out_img_path, quality=92)
 
-        # 4. พาดหัวเรื่อง (Topic)
-        draw.multiline_text((48, 145), wrapped_topic, font=font_title, fill=(255, 255, 255), spacing=12)
 
-        # 5. โครงสร้าง Workflow 3 โหนดแนวตั้ง + เส้นแสงวิ่งเชื่อมโหนด
-        nodes = [
-            {"tag": "STEP 1 • TRIGGER", "text": req.node1, "color": (16, 185, 129), "y": 390},
-            {"tag": "STEP 2 • AI AGENT", "text": req.node2, "color": (168, 85, 247), "y": 620},
-            {"tag": "STEP 3 • ACTION", "text": req.node3, "color": (56, 189, 248), "y": 850},
-        ]
+async def download_ai_image(prompt: str, save_path: str, topic: str, scene_num: int):
+    encoded = urllib.parse.quote(f"{prompt}, vertical 9:16 portrait, high detail, no text")
+    seed = uuid.uuid4().int % 999999
+    url = f"https://pollinations.ai{encoded}?width=720&height=1280&nologo=true&seed={seed}"
+    try:
+        async with httpx.AsyncClient(timeout=45.0, follow_redirects=True) as client:
+            resp = await client.get(url)
+            if resp.status_code == 200 and len(resp.content) > 5000:
+                with open(save_path, "wb") as f:
+                    f.write(resp.content)
+                return
+    except Exception:
+        pass
+    create_fallback_bg(save_path, topic, scene_num)
 
-        # เส้นเชื่อมแนวตั้งตรงกลาง
-        draw.line([(W//2, 460), (W//2, 910)], fill=(51, 65, 85, 255), width=6)
-
-        # จุดพลังงานแสงวิ่งไหลจากบนลงล่าง
-        orb_y = int(460 + (910 - 460) * t)
-        draw.ellipse([W//2 - 14, orb_y - 14, W//2 + 14, orb_y + 14], fill=(56, 189, 248, 120))
-        draw.ellipse([W//2 - 7, orb_y - 7, W//2 + 7, orb_y + 7], fill=(255, 255, 255, 255))
-
-        for idx, n in enumerate(nodes):
-            ny = n["y"]
-            r, g, b = n["color"]
-            dist = abs(orb_y - (ny + 65))
-            active_boost = max(0, 1 - dist / 140)
-            border_w = int(3 + 4 * active_boost)
-            bg_alpha = int(215 + 35 * active_boost)
-
-            draw_rounded_box(
-                draw,
-                [65, ny, W - 65, ny + 135],
-                radius=22,
-                fill=(20, 28, 46, bg_alpha),
-                outline=(r, g, b, 255),
-                width=border_w
-            )
-            draw.text((95, ny + 18), n["tag"], font=font_step_tag, fill=(r, g, b))
-            draw.text((95, ny + 56), n["text"][:28], font=font_node, fill=(248, 250, 252))
-
-        # 6. แถบ Audio Visualizer ด้านล่างขยับตามจังหวะเสียง
-        num_bars = 28
-        bar_w = 12
-        gap = 8
-        start_x = (W - (num_bars * (bar_w + gap))) // 2
-        base_y = 1135
-        for i in range(num_bars):
-            wave = abs(math.sin((t * 2 * math.pi) + (i * 0.45))) * abs(math.cos((t * 4 * math.pi) - (i * 0.2)))
-            bar_h = int(12 + wave * 68)
-            bx = start_x + i * (bar_w + gap)
-            draw_rounded_box(
-                draw,
-                [bx, base_y - bar_h, bx + bar_w, base_y],
-                radius=6,
-                fill=(56, 189, 248, 220)
-            )
-
-        # 7. ข้อความ CTA ด้านล่างสุด
-        draw.text((135, 1165), "คอมเมนต์ \"สนใจ\" รับคู่มือทำตามฟรี!", font=font_sub, fill=(203, 213, 225))
-
-        img.save(f"{frames_dir}/frame_{f:04d}.png", "PNG")
 
 @app.get("/")
-def health_check():
-    return {"status": "ok", "service": "my-edge-tts-animation-v3"}
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "my-edge-tts-multiscene"}
 
-@app.post("/v1/video/reels")
-async def generate_reels(req: ReelsRequest):
-    job_id = str(uuid.uuid4())
-    frames_dir = f"/tmp/{job_id}_frames"
-    os.makedirs(frames_dir, exist_ok=True)
-    audio_path = f"/tmp/{job_id}_voice.mp3"
-    loop_video_path = f"/tmp/{job_id}_loop.mp4"
-    output_path = f"/tmp/{job_id}_final.mp4"
 
+@app.post("/v1/video/multiscene")
+async def generate_multiscene_video(req: MultiSceneRequest):
+    job_id = str(uuid.uuid4())[:8]
+    work_dir = f"/tmp/job_{job_id}"
+    os.makedirs(work_dir, exist_ok=True)
+
+    scenes = [
+        (req.scene1_text, req.scene1_prompt),
+        (req.scene2_text, req.scene2_prompt),
+        (req.scene3_text, req.scene3_prompt),
+        (req.scene4_text, req.scene4_prompt),
+    ]
+
+    segment_files = []
     try:
-        # 1. สร้างเสียงพากย์ Edge-TTS ภาษาไทย
-        communicate = edge_tts.Communicate(req.script, req.voice, rate=req.rate)
-        await communicate.save(audio_path)
-        duration = get_audio_duration(audio_path)
+        for idx, (sc_text, sc_prompt) in enumerate(scenes, start=1):
+            audio_file = f"{work_dir}/audio_{idx}.mp3"
+            raw_img = f"{work_dir}/raw_{idx}.jpg"
+            final_img = f"{work_dir}/img_{idx}.jpg"
+            seg_mp4 = f"{work_dir}/seg_{idx}.mp4"
 
-        # 2. สร้างเฟรมอนิเมชั่นลูป 4 วินาที (48 เฟรม)
-        fps = 12
-        render_animation_frames(req, frames_dir, fps=fps, loop_seconds=4)
+            # 1. สร้างเสียงพากย์ไทยแต่ละฉาก
+            communicate = edge_tts.Communicate(sc_text, req.voice, rate=req.rate)
+            await communicate.save(audio_file)
+            dur = get_audio_duration(audio_file)
 
-        # 3. รวมเฟรมภาพเป็นวิดีโอลูปสั้นๆ 4 วินาที
-        subprocess.run([
-            "ffmpeg", "-y",
-            "-framerate", str(fps),
-            "-i", f"{frames_dir}/frame_%04d.png",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            loop_video_path
-        ], check=True)
+            # 2. ดึงภาพ AI ฟรีจาก Pollinations.ai + ใส่หัวข้อและซับไตเติล
+            await download_ai_image(sc_prompt, raw_img, req.topic, idx)
+            add_subtitle_overlay(raw_img, final_img, req.topic, sc_text)
 
-        # 4. วนลูปวิดีโออนิเมชั่น + ใส่เสียงพากย์ + วิ่งแถบ Progress Bar ด้านล่างจนจบคลิป
-        vf_filter = f"drawbox=x=0:y=ih-10:w=iw*(t/{duration}):h=10:color=#38bdf8@0.9:t=fill"
-        subprocess.run([
-            "ffmpeg", "-y",
-            "-stream_loop", "-1",
-            "-i", loop_video_path,
-            "-i", audio_path,
-            "-vf", vf_filter,
-            "-map", "0:v:0",
-            "-map", "1:a:0",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-shortest",
-            output_path
-        ], check=True)
+            # 3. สร้างคลิปพร้อมเอฟเฟกต์ซูมเข้า-ออก (Zoompan 24fps ประหยัด RAM)
+            fps = 24
+            total_frames = int(dur * fps) + 12
+            if idx % 2 == 1:
+                zp = f"zoompan=z='min(zoom+0.0008,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={total_frames}:s=720x1280:fps={fps}"
+            else:
+                zp = f"zoompan=z='if(lte(zoom,1.0),1.15,max(1.001,zoom-0.0008))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={total_frames}:s=720x1280:fps={fps}"
 
-        return FileResponse(output_path, media_type="video/mp4", filename="reels_animation.mp4")
+            cmd = [
+                "ffmpeg", "-y", "-loop", "1", "-i", final_img, "-i", audio_file,
+                "-vf", zp,
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+                "-c:a", "aac", "-b:a", "128k", "-pix_fmt", "yuv420p",
+                "-t", f"{dur:.2f}", seg_mp4
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            segment_files.append(seg_mp4)
+
+        # 4. รวมทั้ง 4 ฉากเป็นไฟล์เดียว
+        concat_list = f"{work_dir}/list.txt"
+        with open(concat_list, "w") as f:
+            for seg in segment_files:
+                f.write(f"file '{seg}'\n")
+
+        final_mp4 = f"/tmp/reels_{job_id}.mp4"
+        concat_cmd = [
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list,
+            "-c", "copy", final_mp4
+        ]
+        subprocess.run(concat_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        return FileResponse(final_mp4, media_type="video/mp4", filename=f"reels_{job_id}.mp4")
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
